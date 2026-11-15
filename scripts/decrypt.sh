@@ -1,94 +1,137 @@
 #!/usr/bin/env bash
+set -euo pipefail
+umask 077
 
-# Paths refer to unencrypted files and are relative to the current directory.
-# Usage: decrypt.sh [--crypt] [--] file ...
-# Examples:
-#   ./buildSrc/scripts/decrypt.sh signing/release.keystore
-#   ./buildSrc/scripts/decrypt.sh --crypt signing/release.keystore app/google-services.json
-#   ./buildSrc/scripts/decrypt.sh -- "-file with spaces"
-# Set CRYPT_PASS in the environment or enter it when prompted.
+usage() {
+   echo "Usage: $0 [--crypt] [--output path] [--] file ..." >&2
+   echo "Paths refer to plaintext files; by default ciphertext is stored at file.enc." >&2
+   exit 2
+}
+
 mode=decrypt
+output_override=''
 files=()
 while [[ $# -gt 0 ]]; do
    case "$1" in
-      --crypt)
-         mode=encrypt
+      --crypt) mode=encrypt; shift ;;
+      --output)
+         [[ $# -ge 2 && -n "$2" ]] || usage
+         output_override=$2
+         shift 2
          ;;
       --)
          shift
-         while [[ $# -gt 0 ]]; do
-            files+=("$1")
-            shift
-         done
-         break
+         while [[ $# -gt 0 ]]; do files+=("$1"); shift; done
          ;;
-      -*)
-         echo "Unknown option: $1" >&2
-         echo "Usage: $0 [--crypt] [--] file ..." >&2
-         exit 1
-         ;;
-      *)
-         files+=("$1")
-         ;;
+      -*) usage ;;
+      *) files+=("$1"); shift ;;
    esac
-   shift
 done
+[[ ${#files[@]} -gt 0 ]] || usage
+[[ -z "$output_override" || ${#files[@]} -eq 1 ]] || usage
+command -v gpg >/dev/null || { echo "ERROR: gpg is required." >&2; exit 1; }
 
-if [[ ${#files[@]} -eq 0 ]]; then
-   echo "Usage: $0 [--crypt] [--] file ..." >&2
+temp_file=''
+cleanup() {
+   [[ -z "$temp_file" ]] || rm -f -- "$temp_file"
+   unset CRYPT_PASS CRYPT_PASS_CONFIRM
+}
+trap cleanup EXIT
+
+if [[ -z "${CRYPT_PASS:-}" ]]; then
+   [[ -t 0 ]] || { echo "ERROR: A terminal or CRYPT_PASS is required." >&2; exit 1; }
+   IFS= read -r -s -p "Passphrase: " CRYPT_PASS
+   printf '\n' >&2
+   [[ -n "$CRYPT_PASS" ]] || { echo "ERROR: Empty passphrase." >&2; exit 1; }
+   if [[ "$mode" == encrypt ]]; then
+      IFS= read -r -s -p "Repeat passphrase: " CRYPT_PASS_CONFIRM
+      printf '\n' >&2
+   fi
+fi
+if [[ "$mode" == encrypt && "${CRYPT_PASS_CONFIRM:-}" != "$CRYPT_PASS" ]]; then
+   echo "ERROR: Passphrases do not match (set CRYPT_PASS_CONFIRM when using CRYPT_PASS)." >&2
    exit 1
 fi
+[[ "$CRYPT_PASS" != *$'\n'* && "$CRYPT_PASS" != *$'\r'* ]] || {
+   echo "ERROR: Passphrase must not contain a newline." >&2
+   exit 1
+}
+unset CRYPT_PASS_CONFIRM
 
 for file in "${files[@]}"; do
-   if [[ -z "$file" ]]; then
-      echo "File path must not be empty" >&2
-      exit 1
-   fi
-done
-
-pwd
-
-if [[ -z "$CRYPT_PASS" ]]
-then
-   read -sp 'Password: ' CRYPT_PASS
-   if [[ -z "$CRYPT_PASS" ]]
-   then
-      echo "\$CRYPT_PASS Still empty"
-      exit 1
-   fi
-else
-   echo "\$CRYPT_PASS available"
-fi
-
-openssl version
-
-for file in "${files[@]}"; do
-   if [[ "$file" == -* ]]; then
-      file="./$file"
-   fi
-   echo "${file##*/}"
+   [[ -n "$file" ]] || { echo "ERROR: Empty file path." >&2; exit 1; }
+   [[ "$file" != -* ]] || file="./$file"
    if [[ "$mode" == encrypt ]]; then
-      input="$file"
-      output="$file.enc"
-      direction="-e"
+      input=$file
+      output=${output_override:-"$file.enc"}
    else
       input="$file.enc"
-      output="$file"
-      direction="-d"
+      output=${output_override:-"$file"}
    fi
-
-   if ! temp_file=$(mktemp "${output}.tmp.XXXXXX"); then
-      echo "Could not create temporary file for $output" >&2
+   [[ "$output" != -* ]] || output="./$output"
+   [[ -f "$input" && -r "$input" ]] || { echo "ERROR: Cannot read $input" >&2; exit 1; }
+   if [[ -L "$output" ]]; then
+      echo "ERROR: Refusing to replace symlink: $output" >&2
       exit 1
    fi
-   if ! openssl aes-256-cbc "$direction" -salt -pbkdf2 -k "$CRYPT_PASS" -in "$input" -out "$temp_file"; then
-      rm -f "$temp_file"
-      echo "Failed to process $input" >&2
+   if [[ -e "$output" && ! -f "$output" ]]; then
+      echo "ERROR: Refusing to replace non-regular file: $output" >&2
       exit 1
    fi
-   if ! mv -f "$temp_file" "$output"; then
-      rm -f "$temp_file"
-      echo "Could not replace $output" >&2
-      exit 1
+   if [[ "$mode" == encrypt && -e "$output" ]]; then
+      [[ -f "$output" && -t 0 ]] || {
+         echo "ERROR: Output exists or cannot be confirmed interactively: $output" >&2
+         exit 1
+      }
+      read -r -p "Replace $output? [y/N] " answer
+      [[ "$answer" == y || "$answer" == Y ]] || {
+         echo "ERROR: Output not replaced: $output" >&2
+         exit 1
+      }
    fi
+   temp_file=$(mktemp "$(dirname -- "$output")/.decrypt-tmp.XXXXXX")
+   if [[ "$mode" == encrypt ]]; then
+      if ! printf '%s\n' "$CRYPT_PASS" | gpg --batch --yes --no-symkey-cache \
+         --pinentry-mode loopback --passphrase-fd 0 --s2k-mode 3 \
+         --s2k-digest-algo SHA256 --s2k-count 65011712 --cipher-algo AES256 \
+         --symmetric --output "$temp_file" -- "$input"; then
+         echo "ERROR: Encryption failed: $input" >&2
+         exit 1
+      fi
+   else
+      if ! printf '%s\n' "$CRYPT_PASS" | gpg --batch --yes --no-symkey-cache \
+         --pinentry-mode loopback --passphrase-fd 0 --decrypt \
+         --output "$temp_file" -- "$input"; then
+         echo "ERROR: Decryption or integrity verification failed: $input" >&2
+         exit 1
+      fi
+      if [[ -e "$output" ]]; then
+         if cmp -s -- "$output" "$temp_file"; then
+            rm -- "$temp_file"
+            temp_file=''
+            echo "Configuration unchanged: $output"
+            continue
+         else
+            cmp_status=$?
+            if [[ "$cmp_status" -ne 1 ]]; then
+               echo "ERROR: Could not compare existing and restored configuration: $output" >&2
+               exit 1
+            fi
+         fi
+         backup="$output.$(date +%y%m%d-%H%M)"
+         if ! (set -o noclobber; : > "$backup") 2>/dev/null; then
+            echo "ERROR: Cannot create backup (already exists or not writable): $backup" >&2
+            exit 1
+         fi
+         if ! cat -- "$output" > "$backup"; then
+            rm -f -- "$backup"
+            echo "ERROR: Could not create backup: $backup" >&2
+            exit 1
+         fi
+         echo "Previous configuration saved: $backup"
+      fi
+   fi
+   mv -f -- "$temp_file" "$output"
+   temp_file=''
+   printf '%s -> %s\n' "$input" "$output"
 done
