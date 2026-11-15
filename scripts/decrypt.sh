@@ -30,6 +30,17 @@ done
 [[ ${#files[@]} -gt 0 ]] || usage
 [[ -z "$output_override" || ${#files[@]} -eq 1 ]] || usage
 command -v gpg >/dev/null || { echo "ERROR: gpg is required." >&2; exit 1; }
+if ! gpg_options=$(gpg --dump-options); then
+   echo "ERROR: Could not determine supported GnuPG options." >&2
+   exit 1
+fi
+for option in --no-symkey-cache --pinentry-mode --s2k-count; do
+   if ! grep -Fxq -- "$option" <<< "$gpg_options"; then
+      echo "ERROR: GnuPG is too old or lacks $option; install a current GnuPG 2.x and check PATH." >&2
+      exit 1
+   fi
+done
+unset gpg_options option
 
 temp_file=''
 cleanup() {
