@@ -3,10 +3,38 @@ set -euo pipefail
 umask 077
 
 usage() {
-   echo "Usage: $0 [--crypt] [--output path] [--] file ..." >&2
+   echo "Usage: $0 [--defaults <file>... --] [--crypt] [--output path] [--] file ..." >&2
    echo "Paths refer to plaintext files; by default ciphertext is stored at file.enc." >&2
+   echo "With --defaults, the listed files are used when no file arguments are given." >&2
    exit 2
 }
+
+# --defaults <file>... -- [caller args...]
+# Wrapper support: fall back to the given default files when the caller
+# did not name any file of their own.
+if [[ "${1:-}" == "--defaults" ]]; then
+   shift
+   default_files=()
+   while [[ $# -gt 0 && "$1" != "--" ]]; do
+      default_files+=("$1")
+      shift
+   done
+   if [[ $# -gt 0 ]]; then
+      shift
+   fi
+   [[ ${#default_files[@]} -gt 0 ]] || usage
+   caller_has_files=false
+   for arg in "$@"; do
+      if [[ "$arg" == "--" ]]; then
+         caller_has_files=true
+      elif [[ "$arg" != "--crypt" && "$arg" != -* ]]; then
+         caller_has_files=true
+      fi
+   done
+   if [[ "$caller_has_files" == false ]]; then
+      set -- "$@" -- "${default_files[@]}"
+   fi
+fi
 
 mode=decrypt
 output_override=''
